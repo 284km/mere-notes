@@ -1,28 +1,24 @@
 // mere-notes — a realtime app built in Mere, dogfooding the package
 // system from *outside* the compiler's monorepo.
 //
-// Milestone 4b (this file): the collaborative note now converges under
-// concurrent editing (PAIN P8). Instead of last-write-wins on the whole
-// document (M3), edits are character-level CRDT operations:
+// Milestone 4c (this file): intent-preserving collaborative editing. The
+// RGA CRDT now lives on the *client* (see the script in `home`), which
+// generates operations referencing real element ids — so concurrent
+// edits keep each writer's text where they put it, not just "converge
+// somewhere" (the M4b index-based limitation, PAIN P8). Full Unicode
+// code points are carried, so non-ASCII works.
 //
-//   textarea diff ─(intents: "i <idx> <cp>" / "d <idx>")─▶ POST /api/op
-//        ▲                                                     │
-//        │                          server maps idx→anchor id, generates
-//        │                          an RGA op, RPUSHes it to Redis note:ops
-//   EventSource /sse/note                    │
-//        │                          render(op log) ─ redis_publish "note"
-//        └────────── sse_broadcast ◀── JS bridge ◀── Redis "note" channel
+// The server is a thin relay + log:
+//   POST /api/op    body = op lines ("I s c ha as ac codepoint" / "D s c")
+//                   → RPUSH each to Redis note:ops, publish each to "note"
+//   GET  /api/oplog → the whole op log (newline-joined) for bootstrap
+//   GET  /api/note  → server-side render of the log via crdt.mere
+//                     (read-only view / cross-check against the client)
+//   GET  /sse/note  → op stream (each published op) for live updates
 //
-// Redis holds the op log (`note:ops`), which is the authoritative CRDT
-// state: any instance rebuilds the same document by replaying it (see
-// crdt.mere). Ops commute, so this converges across instances over the
-// same Redis fan-out used since M2 — no central serializer.
-//
-// MVP scope (honest limits, PAIN P8): intents are index-based, so under
-// truly simultaneous typing the *positions* can diverge from intent
-// (convergence still holds — no edit is lost). Character codepoints are
-// ASCII-oriented. True intent-preservation wants client-side RGA + an
-// op-level protocol (M4c). Run instructions: see README.
+// Ops commute (crdt.mere), so replaying the log in any order converges;
+// the relay just needs to preserve every op. Redis note:ops is the
+// authoritative history, fanned out across instances as before.
 
 extern fn http_serve: int -> (str -> str) -> unit;
 extern fn http_current_body: unit -> str;
@@ -40,7 +36,6 @@ let redis_host = "127.0.0.1" in
 let redis_port = 15604 in
 let channel    = "note" in
 let ops_key    = "note:ops" in
-let seq_key    = "note:seq" in
 
 let fd = redis_connect redis_host redis_port in
 let _ = if fd < 0 then
@@ -54,7 +49,7 @@ let _ = sse_bridge_from_redis channel redis_host redis_port in
 let port_str = getenv "PORT" in
 let site = if str_eq port_str "" then 8080 else int_of_str port_str in
 
-// ---- op log (authoritative CRDT state in Redis) -----------------------
+// ---- op log (authoritative history in Redis) --------------------------
 
 let rec replies_to_strs = fn (rs: redis_reply list) ->
   match rs with
@@ -71,48 +66,23 @@ let load_lines = fn (u: unit) ->
   | Some xs -> replies_to_strs xs
   | None -> Nil;
 
-let load_doc = fn (u: unit) -> apply_lines Nil (load_lines ());
+let rec join_nl = fn (xs: str list) ->
+  match xs with
+  | Nil -> ""
+  | Cons (x, Nil) -> x
+  | Cons (x, t) -> x ++ "\n" ++ join_nl t;
 
-let next_ctr = fn (u: unit) ->
-  let reply = redis_command fd (Cons ("INCR", Cons (seq_key, Nil))) in
-  match redis_as_int reply with
-  | Some n -> n
-  | None -> 0;
-
-let push_op = fn (o: op) ->
-  let _ = redis_command fd
-    (Cons ("RPUSH", Cons (ops_key, Cons (op_to_str o, Nil)))) in
-  ();
-
-// ---- intent processing (client index-based edits → RGA ops) -----------
-// One intent per line: "i <index> <codepoint>" or "d <index>".
-
-let process_intent = fn (line: str) ->
-  match str_split line " " with
-  | Cons (tag, rest) ->
-    if str_eq tag "i" then
-      match rest with
-      | Cons (idx, Cons (cp, _)) ->
-        let doc = load_doc () in
-        (match anchor_for_index doc (int_of_str idx) with
-         | (ha, asi, act) ->
-           push_op (OpIns (site, next_ctr (), ha, asi, act,
-                           chr (int_of_str cp))))
-      | _ -> ()
-    else if str_eq tag "d" then
-      match rest with
-      | Cons (idx, _) ->
-        let doc = load_doc () in
-        (match id_at_index doc (int_of_str idx) with
-         | (found, s, c) -> if found then push_op (OpDel (s, c)) else ())
-      | _ -> ()
-    else ()
-  | Nil -> ();
-
-let rec process_lines = fn (lines: str list) ->
+// Append + broadcast each op line verbatim.
+let rec relay_lines = fn (lines: str list) ->
   match lines with
   | Nil -> ()
-  | Cons (l, t) -> let _ = process_intent l in process_lines t;
+  | Cons (l, t) ->
+    let _ = if str_eq l "" then ()
+            else
+              let _ = redis_command fd (Cons ("RPUSH", Cons (ops_key, Cons (l, Nil)))) in
+              let _ = redis_publish fd channel ("\{\"op\":" ++ jstr l ++ "}") in
+              () in
+    relay_lines t;
 
 // ---- handlers ----------------------------------------------------------
 
@@ -125,40 +95,66 @@ let home = fn (req: str) ->
   "padding:.6em;box-sizing:border-box}" ++
   "#st\{color:#888;font-size:12px}</style>" ++
   "<h1>mere-notes</h1>" ++
-  "<p><small>A shared note with CRDT sync (M4). Open in two tabs or two " ++
-  "instances and type — edits converge via a Redis op log.</small></p>" ++
+  "<p><small>Collaborative note with a client-side RGA CRDT (M4c). Open " ++
+  "in two tabs or two instances and type at the same time — edits keep " ++
+  "their place and converge. Unicode ok.</small></p>" ++
   "<textarea id=note placeholder=\"start typing…\"></textarea>" ++
   "<p id=st>connecting…</p>" ++
   "<script>\n" ++
   "const ta=document.getElementById('note'),st=document.getElementById('st');\n" ++
-  "let last='';\n" ++
-  "fetch('/api/note').then(r=>r.text()).then(t=>\{ta.value=t;last=t;st.textContent='ready'});\n" ++
-  "ta.addEventListener('input',()=>\{\n" ++
-  "  const o=last,n=ta.value;\n" ++
-  "  let p=0; while(p<o.length&&p<n.length&&o[p]===n[p]) p++;\n" ++
-  "  let s=0; while(s<o.length-p&&s<n.length-p&&o[o.length-1-s]===n[n.length-1-s]) s++;\n" ++
-  "  const del=o.length-p-s, ins=n.slice(p,n.length-s);\n" ++
-  "  let lines=[];\n" ++
-  "  for(let k=0;k<del;k++) lines.push('d '+p);\n" ++
-  "  for(let k=0;k<ins.length;k++) lines.push('i '+(p+k)+' '+ins.charCodeAt(k));\n" ++
-  "  last=n;\n" ++
-  "  if(lines.length) fetch('/api/op',\{method:'POST',body:lines.join('\\n')});\n" ++
-  "});\n" ++
+  "const MY=Math.floor(Math.random()*2000000000)+1; let ctr=0;\n" ++
+  "let rga=[]; const seen=new Set();\n" ++
+  "function applyIns(s,c,ha,as_,ac,cp)\{const k=s+':'+c; if(seen.has(k))return; seen.add(k);" ++
+    "rga.push(\{s,c,ha,as:as_,ac,cp,del:false})}\n" ++
+  "function applyDel(s,c)\{const e=rga.find(e=>e.s===s&&e.c===c); if(e)e.del=true}\n" ++
+  "function applyLine(l)\{const t=l.split(' ');" ++
+    "if(t[0]==='I')applyIns(+t[1],+t[2],t[3]==='1',+t[4],+t[5],+t[6]);" ++
+    "else if(t[0]==='D')applyDel(+t[1],+t[2])}\n" ++
+  "function ordered()\{const out=[];" ++
+    "function walk(root,as_,ac)\{let ks=rga.filter(e=>root?!e.ha:(e.ha&&e.as===as_&&e.ac===ac));" ++
+    "ks.sort((x,y)=>x.c!==y.c?y.c-x.c:y.s-x.s);" ++
+    "for(const k of ks)\{out.push(k); walk(false,k.s,k.c)}}" ++
+    "walk(true,0,0); return out}\n" ++
+  "function liveEls()\{return ordered().filter(e=>!e.del)}\n" ++
+  "function renderStr()\{return liveEls().map(e=>String.fromCodePoint(e.cp)).join('')}\n" ++
+  "function insLine(s,c,ha,as_,ac,cp)\{return 'I '+s+' '+c+' '+(ha?'1':'0')+' '+as_+' '+ac+' '+cp}\n" ++
+  "function delLine(e)\{return 'D '+e.s+' '+e.c}\n" ++
+  "function send(lines)\{if(lines.length)fetch('/api/op',\{method:'POST',body:lines.join('\\n')})}\n" ++
+  "function onInput()\{\n" ++
+  "  const oldA=liveEls(), oldT=Array.from(renderStr()), newT=Array.from(ta.value);\n" ++
+  "  let p=0; while(p<oldT.length&&p<newT.length&&oldT[p]===newT[p]) p++;\n" ++
+  "  let sf=0; while(sf<oldT.length-p&&sf<newT.length-p&&oldT[oldT.length-1-sf]===newT[newT.length-1-sf]) sf++;\n" ++
+  "  const del=oldT.length-p-sf, ins=newT.slice(p,newT.length-sf), lines=[];\n" ++
+  "  for(let k=0;k<del;k++) lines.push(delLine(oldA[p+k]));\n" ++
+  "  let ha=p>0, as_=p>0?oldA[p-1].s:0, ac=p>0?oldA[p-1].c:0;\n" ++
+  "  for(const ch of ins)\{const c=++ctr, cp=ch.codePointAt(0);" ++
+    "lines.push(insLine(MY,c,ha,as_,ac,cp)); applyIns(MY,c,ha,as_,ac,cp); ha=true; as_=MY; ac=c}\n" ++
+  "  for(let k=0;k<del;k++) applyDel(oldA[p+k].s,oldA[p+k].c);\n" ++
+  "  send(lines);\n" ++
+  "}\n" ++
+  "ta.addEventListener('input',onInput);\n" ++
   "const es=new EventSource('/sse/note');\n" ++
   "es.onopen=()=>\{st.textContent='ready'};\n" ++
-  "es.onmessage=(e)=>\{const m=JSON.parse(e.data);" ++
-    "if(document.activeElement!==ta)\{ta.value=m.text;last=m.text;st.textContent='updated'}};\n" ++
+  "es.onmessage=(e)=>\{const m=JSON.parse(e.data); applyLine(m.op);" ++
+    "const cur=ta.selectionStart, nt=renderStr();" ++
+    "if(nt!==ta.value)\{ta.value=nt; const pos=Math.min(cur,nt.length); ta.selectionStart=ta.selectionEnd=pos}" ++
+    "st.textContent='synced'};\n" ++
+  "fetch('/api/oplog').then(r=>r.text()).then(t=>\{" ++
+    "if(t)t.split('\\n').forEach(l=>\{if(l)applyLine(l)});" ++
+    "ta.value=renderStr(); st.textContent='ready'});\n" ++
   "</script>\n" ;
+
+let get_oplog = fn (req: str) ->
+  let _ = http_set_content_type "text/plain; charset=utf-8" in
+  join_nl (load_lines ()) ;
 
 let get_note = fn (req: str) ->
   let _ = http_set_content_type "text/plain; charset=utf-8" in
-  render (load_doc ()) ;
+  render (apply_lines Nil (load_lines ())) ;
 
 let post_op = fn (req: str) ->
   let body = http_current_body () in
-  let _ = process_lines (str_split body "\n") in
-  let text = render (load_doc ()) in
-  let _ = redis_publish fd channel ("\{\"text\":" ++ jstr text ++ "}") in
+  let _ = relay_lines (str_split body "\n") in
   let _ = http_set_content_type "application/json" in
   "\{\"ok\":true}\n" ;
 
@@ -168,14 +164,15 @@ let not_found = fn (req: str) ->
   "not found\n" ;
 
 let routes =
-  Cons (route "GET"  "/"          home,
-  Cons (route "GET"  "/api/note"  get_note,
-  Cons (route "POST" "/api/op"    post_op,
-  Nil))) in
+  Cons (route "GET"  "/"           home,
+  Cons (route "GET"  "/api/oplog"  get_oplog,
+  Cons (route "GET"  "/api/note"   get_note,
+  Cons (route "POST" "/api/op"     post_op,
+  Nil)))) in
 
 let handle = router routes not_found in
 
-let _ = print ("mere-notes (CRDT) on :" ++ show site
+let _ = print ("mere-notes (CRDT/client) on :" ++ show site
             ++ " (redis " ++ redis_host ++ ":" ++ show redis_port ++ ")") in
 let _ = http_serve site handle in
 0

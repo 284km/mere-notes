@@ -5,7 +5,7 @@ built **outside** the compiler monorepo to dogfood the package system
 and surface real pain. See [PAIN.md](./PAIN.md) for the running friction
 log — that log is the point of this project as much as the app is.
 
-`main.mere` is the collaborative note (milestone 3). Earlier milestones
+`main.mere` is the collaborative note (milestone 4c). Earlier milestones
 are preserved in git history.
 
 ## Milestones
@@ -19,10 +19,15 @@ are preserved in git history.
 3. **Collaborative note (LWW)** — a shared document with Redis as the
    authoritative store; edits POST the full text and fan out live. WS
    inbound was avoided via POST+Redis (PAIN P5). (`Milestone 3` commit.)
-4. **CRDT collaborative note** ← you are here. Edits are character-level
-   RGA operations ([crdt.mere](./crdt.mere)) appended to a Redis op log;
-   any instance rebuilds the doc by replaying it, so **concurrent edits
+4. **CRDT collaborative note**. Edits are character-level RGA operations
+   ([crdt.mere](./crdt.mere)) on a Redis op log, so **concurrent edits
    converge with nothing lost** — fixing M3's last-write-wins (PAIN P8).
+   - **4b**: server maps index intents to ops (convergent, but positions
+     can drift under simultaneous typing). (`Milestone 4b` commit.)
+   - **4c** ← you are here: the RGA runs **client-side** and emits ops with
+     real element ids, so editing is **intent-preserving**; the server is
+     a thin op relay. Full Unicode code points client-side. (`GET /api/note`
+     server-render is ASCII-only — Mere strings are byte-oriented, PAIN P10.)
 
 ## Dependencies
 

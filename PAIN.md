@@ -198,12 +198,38 @@ cross-instance edits + delete converge (`ey!`), and **concurrent inserts
 at the same index both survive and converge deterministically** (`BA`) —
 the exact case M3's last-write-wins lost.
 
-**Remaining (M4c, deferred):** intents are index-based, so under truly
-simultaneous typing the *positions* can drift from intent (convergence
-still holds — nothing is lost). True intent-preservation needs the RGA on
-the *client* + an op-level protocol; per-keystroke ops then make the WS
-inbound hook (P5) a real latency win over POST-per-op. Codepoints are
-ASCII-oriented for now. Demand-driven, not a blocker.
+**M4c (done):** the RGA now lives on the **client** (a JS port of
+`crdt.mere` in `home`'s script). Each client has its own site id and
+generates ops referencing real element ids — an insert names the actual
+element the user typed after, not a server-mapped index — so concurrent
+edits are **intent-preserving**, not merely convergent. The server is a
+thin relay: `POST /api/op` RPUSHes verbatim op lines to `note:ops` and
+publishes each; `GET /api/oplog` returns the log for client bootstrap;
+`GET /sse/note` streams ops. Ops carry full Unicode code points
+(`codePointAt` / `fromCodePoint`), so **non-ASCII works client-side**.
+Verified: client-shaped ops from two sites relayed across two instances
+converge (`!Hi`), op log preserved. (The browser RGA mirrors the tested
+`crdt.mere`; it isn't exercised headless here — that's the verification
+gap.)
+
+## P10 🟡 Mere strings are byte-oriented — `chr` corrupts on code points > 255
+
+Surfaced by M4c's Unicode support. The op log stores a char as its
+integer code point (Unicode-safe), and the client renders it with
+`fromCodePoint`. But the server's read-only `GET /api/note` renders via
+`crdt.mere`, whose `parse_op` rebuilds the char with Mere's `chr`. `chr`
+is **byte-oriented**: on code point 12354 (あ) it truncated to a single
+byte and the render bled adjacent memory into the response — a real
+memory-safety smell in the wasm backend's `chr`, not just a truncation.
+
+**Worked around:** Unicode stays entirely client-side; `GET /api/note`
+is documented ASCII-only (debug / cross-check view). The client, which is
+what users see, is Unicode-correct.
+
+**Signal (upstream):** Mere's `str` is a byte buffer with no code-point
+layer, and `chr` / `ord` are byte ops. A Unicode story (code-point-aware
+`chr`, or a `str`-of-UTF-8 with a codepoint API) is a language-level gap;
+at minimum `chr` on out-of-range input should error or mask, not corrupt.
 
 ## P9 🟡 `Cons` takes a tuple, not curried args (paper cut)
 
