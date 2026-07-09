@@ -33,6 +33,29 @@ let orderD = Cons (insA, Cons (insB, Cons (insX, Cons (OpDel (1, 1), Nil)))) in
 let rd = render (apply_ops Nil orderD) in
 let del_ok = str_eq rd "XB" in
 
+// Document state after order1 (live order: X, A, B).
+let doc = apply_ops Nil order1 in
+
+// Serialise op log → parse back → apply → same render ("XAB").
+let rec to_lines = fn (os: op list) ->
+  match os with
+  | Nil -> Nil
+  | Cons (o, t) -> Cons (op_to_str o, to_lines t) in
+let rt = render (apply_lines Nil (to_lines order1)) in
+let serial_ok = str_eq rt "XAB" in
+
+// anchor_for_index: index 1 inserts after the first live char (X = id 2,1).
+let anchor_ok =
+  match anchor_for_index doc 1 with
+  | (ha, s, c) -> ha && s == 2 && c == 1 in
+
+// id_at_index: visible index 0 is X (2,1); index 2 is B (1,2).
+let idx_ok =
+  match id_at_index doc 0 with
+  | (f0, s0, c0) ->
+    match id_at_index doc 2 with
+    | (f2, s2, c2) -> f0 && s0 == 2 && c0 == 1 && f2 && s2 == 1 && c2 == 2 in
+
 let _ = print ("order1 = " ++ r1) in
 let _ = print ("order2 = " ++ r2) in
 let _ = print ("order3 = " ++ r3) in
@@ -40,4 +63,7 @@ let _ = print ("delete = " ++ rd) in
 let _ = print (if converge then "PASS converge (all XAB)" else "FAIL converge") in
 let _ = print (if idem then "PASS idempotent" else "FAIL idempotent") in
 let _ = print (if del_ok then "PASS delete (XB)" else "FAIL delete") in
-if converge && idem && del_ok then 0 else 1
+let _ = print (if serial_ok then "PASS serialise round-trip" else "FAIL serialise") in
+let _ = print (if anchor_ok then "PASS anchor_for_index" else "FAIL anchor") in
+let _ = print (if idx_ok then "PASS id_at_index" else "FAIL id_at_index") in
+if converge && idem && del_ok && serial_ok && anchor_ok && idx_ok then 0 else 1

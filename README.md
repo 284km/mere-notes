@@ -16,11 +16,13 @@ are preserved in git history.
    instance reaches SSE clients on every instance. Switched from WS to
    SSE+POST because cross-instance fan-out needs the server to see each
    message (PAIN P5/P6). (in the `Milestone 2` commit.)
-3. **Collaborative note** ← you are here. A shared document with Redis as
-   the authoritative store (`GET`/`SET note:main`); edits POST the full
-   text, persist, and fan out live across instances. The WS-inbound
-   "wall" was avoided via POST+Redis (PAIN P5); concurrent editing is
-   last-write-wins for now (PAIN P8).
+3. **Collaborative note (LWW)** — a shared document with Redis as the
+   authoritative store; edits POST the full text and fan out live. WS
+   inbound was avoided via POST+Redis (PAIN P5). (`Milestone 3` commit.)
+4. **CRDT collaborative note** ← you are here. Edits are character-level
+   RGA operations ([crdt.mere](./crdt.mere)) appended to a Redis op log;
+   any instance rebuilds the doc by replaying it, so **concurrent edits
+   converge with nothing lost** — fixing M3's last-write-wins (PAIN P8).
 
 ## Dependencies
 

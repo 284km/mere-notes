@@ -1,37 +1,28 @@
 // mere-notes — a realtime app built in Mere, dogfooding the package
 // system from *outside* the compiler's monorepo.
 //
-// Milestone 3 (this file): a collaborative note. Everyone editing the
-// same document sees each other's changes live, across server instances.
+// Milestone 4b (this file): the collaborative note now converges under
+// concurrent editing (PAIN P8). Instead of last-write-wins on the whole
+// document (M3), edits are character-level CRDT operations:
 //
-//   textarea ─(debounced POST /api/note, full text)─▶ instance
-//        ▲                                              │
-//        │                                     SET note:main <text>
-//   EventSource /sse/note                      redis_publish "note"
-//        │                                              │
-//        └──────── sse_broadcast ◀── JS bridge ◀── Redis "note" channel
+//   textarea diff ─(intents: "i <idx> <cp>" / "d <idx>")─▶ POST /api/op
+//        ▲                                                     │
+//        │                          server maps idx→anchor id, generates
+//        │                          an RGA op, RPUSHes it to Redis note:ops
+//   EventSource /sse/note                    │
+//        │                          render(op log) ─ redis_publish "note"
+//        └────────── sse_broadcast ◀── JS bridge ◀── Redis "note" channel
 //
-// Redis is the authoritative store (key `note:main`): a fresh client
-// GETs the current text on load, edits SET it, and every instance's SSE
-// bridge relays the change to its connected editors.
+// Redis holds the op log (`note:ops`), which is the authoritative CRDT
+// state: any instance rebuilds the same document by replaying it (see
+// crdt.mere). Ops commute, so this converges across instances over the
+// same Redis fan-out used since M2 — no central serializer.
 //
-// About the WebSocket "wall" (PAIN P5): collaborative editing was
-// supposed to force a server-side WS inbound hook. It didn't — routing
-// each edit through POST (which Mere already sees) + Redis handles
-// receive/apply/persist/fan-out end to end, no WS inbound needed. The
-// genuine limitation that remains is *concurrent* editing: this MVP is
-// last-write-wins on the whole document, so two people typing at once
-// clobber each other. Fixing that (OT/CRDT + a low-latency op channel)
-// is where WS inbound / a richer edit protocol becomes a real
-// correctness motivator — see PAIN P8. Deferred, demand-driven.
-//
-// Run (needs Redis + the node host — see README):
-//   docker run -d --name mere-notes-redis -p 15604:6379 redis:7
-//   MERE=../merelang/mere
-//   $MERE/_build/default/bin/mere.exe -w main.mere > /tmp/notes.wat
-//   wat2wasm --enable-tail-call /tmp/notes.wat -o /tmp/notes.wasm
-//   node $MERE/scripts/run_http_server.js /tmp/notes.wasm
-//   # open http://localhost:8080/ in two tabs (or two instances) and type
+// MVP scope (honest limits, PAIN P8): intents are index-based, so under
+// truly simultaneous typing the *positions* can diverge from intent
+// (convergence still holds — no edit is lost). Character codepoints are
+// ASCII-oriented. True intent-preservation wants client-side RGA + an
+// op-level protocol (M4c). Run instructions: see README.
 
 extern fn http_serve: int -> (str -> str) -> unit;
 extern fn http_current_body: unit -> str;
@@ -43,14 +34,14 @@ import "http/router.mere";
 import "http/escape.mere";
 import "http/sse.mere";
 import "db/redis.mere";
+import "crdt.mere";
 
 let redis_host = "127.0.0.1" in
 let redis_port = 15604 in
 let channel    = "note" in
-let note_key   = "note:main" in
+let ops_key    = "note:ops" in
+let seq_key    = "note:seq" in
 
-// One connection for GET / SET / PUBLISH; the SUBSCRIBE side is the JS
-// bridge (sse_bridge_from_redis), so this fd never enters subscribe mode.
 let fd = redis_connect redis_host redis_port in
 let _ = if fd < 0 then
           let _ = print ("redis connect failed at "
@@ -60,7 +51,70 @@ let _ = if fd < 0 then
 
 let _ = sse_bridge_from_redis channel redis_host redis_port in
 
-// ---- handlers ---------------------------------------------------------
+let port_str = getenv "PORT" in
+let site = if str_eq port_str "" then 8080 else int_of_str port_str in
+
+// ---- op log (authoritative CRDT state in Redis) -----------------------
+
+let rec replies_to_strs = fn (rs: redis_reply list) ->
+  match rs with
+  | Nil -> Nil
+  | Cons (r, t) ->
+    match redis_as_str r with
+    | Some s -> Cons (s, replies_to_strs t)
+    | None -> replies_to_strs t;
+
+let load_lines = fn (u: unit) ->
+  let reply = redis_command fd
+    (Cons ("LRANGE", Cons (ops_key, Cons ("0", Cons ("-1", Nil))))) in
+  match redis_as_arr reply with
+  | Some xs -> replies_to_strs xs
+  | None -> Nil;
+
+let load_doc = fn (u: unit) -> apply_lines Nil (load_lines ());
+
+let next_ctr = fn (u: unit) ->
+  let reply = redis_command fd (Cons ("INCR", Cons (seq_key, Nil))) in
+  match redis_as_int reply with
+  | Some n -> n
+  | None -> 0;
+
+let push_op = fn (o: op) ->
+  let _ = redis_command fd
+    (Cons ("RPUSH", Cons (ops_key, Cons (op_to_str o, Nil)))) in
+  ();
+
+// ---- intent processing (client index-based edits → RGA ops) -----------
+// One intent per line: "i <index> <codepoint>" or "d <index>".
+
+let process_intent = fn (line: str) ->
+  match str_split line " " with
+  | Cons (tag, rest) ->
+    if str_eq tag "i" then
+      match rest with
+      | Cons (idx, Cons (cp, _)) ->
+        let doc = load_doc () in
+        (match anchor_for_index doc (int_of_str idx) with
+         | (ha, asi, act) ->
+           push_op (OpIns (site, next_ctr (), ha, asi, act,
+                           chr (int_of_str cp))))
+      | _ -> ()
+    else if str_eq tag "d" then
+      match rest with
+      | Cons (idx, _) ->
+        let doc = load_doc () in
+        (match id_at_index doc (int_of_str idx) with
+         | (found, s, c) -> if found then push_op (OpDel (s, c)) else ())
+      | _ -> ()
+    else ()
+  | Nil -> ();
+
+let rec process_lines = fn (lines: str list) ->
+  match lines with
+  | Nil -> ()
+  | Cons (l, t) -> let _ = process_intent l in process_lines t;
+
+// ---- handlers ----------------------------------------------------------
 
 let home = fn (req: str) ->
   let _ = http_set_content_type "text/html; charset=utf-8" in
@@ -71,39 +125,39 @@ let home = fn (req: str) ->
   "padding:.6em;box-sizing:border-box}" ++
   "#st\{color:#888;font-size:12px}</style>" ++
   "<h1>mere-notes</h1>" ++
-  "<p><small>A shared note. Open this in two tabs or two instances and " ++
-  "type — edits sync live via Redis. (MVP: last-write-wins; see PAIN " ++
-  "P8.)</small></p>" ++
+  "<p><small>A shared note with CRDT sync (M4). Open in two tabs or two " ++
+  "instances and type — edits converge via a Redis op log.</small></p>" ++
   "<textarea id=note placeholder=\"start typing…\"></textarea>" ++
   "<p id=st>connecting…</p>" ++
   "<script>\n" ++
   "const ta=document.getElementById('note'),st=document.getElementById('st');\n" ++
-  "fetch('/api/note').then(r=>r.text()).then(t=>\{ta.value=t;st.textContent='ready'});\n" ++
-  "let timer=null;\n" ++
-  "ta.addEventListener('input',()=>\{clearTimeout(timer);" ++
-    "st.textContent='saving…';" ++
-    "timer=setTimeout(()=>\{fetch('/api/note',\{method:'POST',body:ta.value})" ++
-      ".then(()=>\{st.textContent='saved'})},250)});\n" ++
+  "let last='';\n" ++
+  "fetch('/api/note').then(r=>r.text()).then(t=>\{ta.value=t;last=t;st.textContent='ready'});\n" ++
+  "ta.addEventListener('input',()=>\{\n" ++
+  "  const o=last,n=ta.value;\n" ++
+  "  let p=0; while(p<o.length&&p<n.length&&o[p]===n[p]) p++;\n" ++
+  "  let s=0; while(s<o.length-p&&s<n.length-p&&o[o.length-1-s]===n[n.length-1-s]) s++;\n" ++
+  "  const del=o.length-p-s, ins=n.slice(p,n.length-s);\n" ++
+  "  let lines=[];\n" ++
+  "  for(let k=0;k<del;k++) lines.push('d '+p);\n" ++
+  "  for(let k=0;k<ins.length;k++) lines.push('i '+(p+k)+' '+ins.charCodeAt(k));\n" ++
+  "  last=n;\n" ++
+  "  if(lines.length) fetch('/api/op',\{method:'POST',body:lines.join('\\n')});\n" ++
+  "});\n" ++
   "const es=new EventSource('/sse/note');\n" ++
   "es.onopen=()=>\{st.textContent='ready'};\n" ++
   "es.onmessage=(e)=>\{const m=JSON.parse(e.data);" ++
-    // Don't clobber the local cursor while this user is typing; only
-    // adopt remote text when the textarea isn't focused. This naive
-    // rule is exactly the concurrent-edit limitation (PAIN P8).
-    "if(document.activeElement!==ta)\{ta.value=m.text;st.textContent='updated'}};\n" ++
+    "if(document.activeElement!==ta)\{ta.value=m.text;last=m.text;st.textContent='updated'}};\n" ++
   "</script>\n" ;
 
 let get_note = fn (req: str) ->
-  let reply = redis_command fd (Cons ("GET", Cons (note_key, Nil))) in
-  let text = match redis_as_str reply with
-             | Some s -> s
-             | None -> "" in
   let _ = http_set_content_type "text/plain; charset=utf-8" in
-  text ;
+  render (load_doc ()) ;
 
-let post_note = fn (req: str) ->
-  let text = http_current_body () in
-  let _ = redis_command fd (Cons ("SET", Cons (note_key, Cons (text, Nil)))) in
+let post_op = fn (req: str) ->
+  let body = http_current_body () in
+  let _ = process_lines (str_split body "\n") in
+  let text = render (load_doc ()) in
   let _ = redis_publish fd channel ("\{\"text\":" ++ jstr text ++ "}") in
   let _ = http_set_content_type "application/json" in
   "\{\"ok\":true}\n" ;
@@ -116,15 +170,12 @@ let not_found = fn (req: str) ->
 let routes =
   Cons (route "GET"  "/"          home,
   Cons (route "GET"  "/api/note"  get_note,
-  Cons (route "POST" "/api/note"  post_note,
+  Cons (route "POST" "/api/op"    post_op,
   Nil))) in
 
 let handle = router routes not_found in
 
-let port_str = getenv "PORT" in
-let port = if str_eq port_str "" then 8080 else int_of_str port_str in
-
-let _ = print ("mere-notes on :" ++ show port
+let _ = print ("mere-notes (CRDT) on :" ++ show site
             ++ " (redis " ++ redis_host ++ ":" ++ show redis_port ++ ")") in
-let _ = http_serve port handle in
+let _ = http_serve site handle in
 0

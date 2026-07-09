@@ -90,16 +90,87 @@ let rec sort_desc = fn (xs: elem list) ->
   | Nil -> Nil
   | Cons (h, t) -> insert_desc h (sort_desc t);
 
-// Depth-first RGA walk. Emit each live char, then recurse into the chars
-// inserted after it.
-let rec render_from = fn (doc: elem list) -> fn (root: bool) -> fn (a_site: int) -> fn (a_ctr: int) ->
-  render_list doc (sort_desc (children doc root a_site a_ctr))
-and render_list = fn (doc: elem list) -> fn (kids: elem list) ->
+// Depth-first RGA walk → the full element sequence in document order
+// (tombstones included). Everything else derives from this.
+let rec lin_from = fn (doc: elem list) -> fn (root: bool) -> fn (a_site: int) -> fn (a_ctr: int) ->
+  lin_list doc (sort_desc (children doc root a_site a_ctr))
+and lin_list = fn (doc: elem list) -> fn (kids: elem list) ->
   match kids with
-  | Nil -> ""
-  | Cons (Elem (es, ec, _, _, _, ch, del), t) ->
-    (if del then "" else ch)
-    ++ render_from doc false es ec
-    ++ render_list doc t;
+  | Nil -> Nil
+  | Cons (Elem (es, ec, eh, ea1, ea2, ch, del), t) ->
+    list_append
+      (Cons (Elem (es, ec, eh, ea1, ea2, ch, del), lin_from doc false es ec))
+      (lin_list doc t);
 
-let render = fn (doc: elem list) -> render_from doc true 0 0;
+let linearize = fn (doc: elem list) -> lin_from doc true 0 0;
+
+let rec lin_render = fn (es: elem list) ->
+  match es with
+  | Nil -> ""
+  | Cons (Elem (_, _, _, _, _, ch, del), t) ->
+    (if del then "" else ch) ++ lin_render t;
+
+let render = fn (doc: elem list) -> lin_render (linearize doc);
+
+// Live (non-tombstoned) elements in document order.
+let rec live_only = fn (es: elem list) ->
+  match es with
+  | Nil -> Nil
+  | Cons (Elem (s, c, h, a1, a2, ch, del), t) ->
+    if del then live_only t
+    else Cons (Elem (s, c, h, a1, a2, ch, del), live_only t);
+
+let rec nth_elem = fn (es: elem list) -> fn (i: int) ->
+  match es with
+  | Nil -> None
+  | Cons (h, t) -> if i <= 0 then Some h else nth_elem t (i - 1);
+
+// The "insert after" anchor for a visible index i (0 = document start).
+// Returns (has_after, after_site, after_ctr).
+let anchor_for_index = fn (doc: elem list) -> fn (i: int) ->
+  if i <= 0 then (false, 0, 0)
+  else
+    let live = live_only (linearize doc) in
+    match nth_elem live (i - 1) with
+    | Some (Elem (s, c, _, _, _, _, _)) -> (true, s, c)
+    | None -> (false, 0, 0);
+
+// The id of the live element at visible index i (for delete).
+// Returns (found, site, ctr).
+let id_at_index = fn (doc: elem list) -> fn (i: int) ->
+  let live = live_only (linearize doc) in
+  match nth_elem live i with
+  | Some (Elem (s, c, _, _, _, _, _)) -> (true, s, c)
+  | None -> (false, 0, 0);
+
+// --- op (de)serialisation for the Redis op log --------------------------
+// Insert: "I site ctr has_aft aft_site aft_ctr <codepoint>"
+// Delete: "D site ctr"
+
+let op_to_str = fn (o: op) ->
+  match o with
+  | OpIns (s, c, ha, asi, act, ch) ->
+    "I " ++ show s ++ " " ++ show c ++ " " ++ (if ha then "1" else "0")
+    ++ " " ++ show asi ++ " " ++ show act ++ " " ++ show (ord ch)
+  | OpDel (s, c) -> "D " ++ show s ++ " " ++ show c;
+
+let parse_op = fn (line: str) ->
+  match str_split line " " with
+  | Cons (tag, rest) ->
+    if str_eq tag "I" then
+      match rest with
+      | Cons (s, Cons (c, Cons (ha, Cons (asi, Cons (act, Cons (cp, _)))))) ->
+        OpIns (int_of_str s, int_of_str c, str_eq ha "1",
+               int_of_str asi, int_of_str act, chr (int_of_str cp))
+      | _ -> OpDel (0, 0)
+    else
+      match rest with
+      | Cons (s, Cons (c, _)) -> OpDel (int_of_str s, int_of_str c)
+      | _ -> OpDel (0, 0)
+  | Nil -> OpDel (0, 0);
+
+// Rebuild a document from a list of serialised op lines.
+let rec apply_lines = fn (doc: elem list) -> fn (lines: str list) ->
+  match lines with
+  | Nil -> doc
+  | Cons (l, t) -> apply_lines (apply_op doc (parse_op l)) t;

@@ -145,7 +145,7 @@ Adding the Redis dependency meant another manual `cp` into
 didn't bite — but that's luck, not hygiene; the whole-package vendoring
 hazard from P2 is unchanged.
 
-## P8 🟡 Concurrent editing: last-write-wins loses edits (CRDT core landed)
+## P8 🟢 Concurrent editing: converges via CRDT (was last-write-wins)
 
 The collaborative note (M3) is last-write-wins on the *whole document*:
 each edit POSTs the full textarea, `SET note:main`, and fans out. Two
@@ -172,11 +172,23 @@ child chars (`XB`). **Positive language finding:** a non-trivial CRDT
 (ADTs, nested patterns, mutual recursion, string building) compiled and
 ran first try — no language friction, unlike the `Cons` paper cut (P9).
 
-**M4b (next):** wire the CRDT into the app — generate insert/delete ops
-from textarea edits client-side, apply on the server, broadcast ops (not
-whole text) over Redis, converge on every instance. Persist the op log /
-materialised doc in Redis. This is also where per-keystroke ops make the
-WS-inbound hook (P5) a real latency win over POST-per-op.
+**M4b (done):** wired into the app. Redis holds the op log `note:ops` as
+the authoritative CRDT state; any instance rebuilds the doc by replaying
+it. The client diffs its textarea and POSTs index-based intents
+(`i <idx> <cp>` / `d <idx>`); the server maps each index to an anchor id
+in its current doc, generates an RGA op (site = instance port, ctr = a
+Redis `INCR`), RPUSHes it, then renders and publishes the full text over
+the existing SSE fan-out. Verified across two instances: sequential
+cross-instance edits + delete converge (`ey!`), and **concurrent inserts
+at the same index both survive and converge deterministically** (`BA`) —
+the exact case M3's last-write-wins lost.
+
+**Remaining (M4c, deferred):** intents are index-based, so under truly
+simultaneous typing the *positions* can drift from intent (convergence
+still holds — nothing is lost). True intent-preservation needs the RGA on
+the *client* + an op-level protocol; per-keystroke ops then make the WS
+inbound hook (P5) a real latency win over POST-per-op. Codepoints are
+ASCII-oriented for now. Demand-driven, not a blocker.
 
 ## P9 🟡 `Cons` takes a tuple, not curried args (paper cut)
 
