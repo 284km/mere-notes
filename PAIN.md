@@ -13,18 +13,20 @@ SSE + Redis pub/sub fan-out (both shipped & verified).
 
 ---
 
-## P1 🟡 No standalone package repos to depend on
+## P1 🟢 No standalone package repos to depend on (fixed by `mere install`)
 
 `mere-http` / `mere-db` don't exist as git repos — the code lives in
 `merelang/mere` under `contrib/`. So the documented happy path
-(`git clone https://github.com/<owner>/mere-http .mere_modules/mere-http`)
-is impossible. Worked around by manual `cp` from a sibling monorepo
-checkout, pinned to commit `0f4dd7a` in `.mere_modules/mere-http/VENDOR.md`.
+(`git clone https://github.com/<owner>/mere-http …`) was impossible, and
+M1–M3 worked around it by manual `cp` from a sibling monorepo checkout.
 
-**Signal:** this *is* the "polyrepo split — decide when real demand
-arises" trigger from `58_direction_paper.md`. Options: (a) publish
-contrib packages as their own repos; (b) ship a `mere vendor` tool that
-carves a package subtree out of the monorepo into `.mere_modules/`.
+**Resolution:** this drove the v0.2 `mere install` + `mere.toml` design
+(project notes 61). Rather than split contrib into polyrepos, the manifest
+declares a **monorepo `subdir` dependency**
+(`http = { git = ".../mere", subdir = "contrib/http", rev = "…" }`) and
+`mere install` fetches it into `.mere_modules/`. This repo now uses that
+flow: `mere.toml` + `mere.lock` are committed, `.mere_modules/` is
+generated. Manual `cp` and the per-package `VENDOR.md` notes are gone.
 
 ## P2 🟢 Vendored package dir name must mirror the source layout
 
@@ -66,14 +68,16 @@ above): the 3 playground demos `counter/echo/wordcount.mere` import
 `contrib/dom/dom.mere` (project-root-relative) while their `selfhost-*`
 siblings use `../../dom/dom.mere`. Harmonising those is a small, safe PR.
 
-## P3 🟡 No version pinning in the language
+## P3 🟢 No version pinning (fixed by `mere.lock`)
 
-Which compiler/contrib revision this app targets is recorded by hand in
-`VENDOR.md`. Nothing in the language enforces it; if `contrib/http`
-evolves, this copy silently drifts.
+The targeted compiler/contrib revision used to be recorded by hand in
+`VENDOR.md`, unenforced and prone to silent drift.
 
-**Signal:** the known v0.1 non-goal (`mere.toml` manifest + lockfile).
-The dogfood now has a concrete consumer that would use it.
+**Resolution:** `mere.toml` pins each dependency to a `rev`, and
+`mere install` writes `mere.lock` with the resolved full commit sha **and
+a content hash** per package (transitive deps included), so installs are
+reproducible and drift is detectable. Exact-rev only for now — semver
+ranges are deferred to v0.3+.
 
 ## P4 🔴 Toolchain distribution: no installed `mere`
 

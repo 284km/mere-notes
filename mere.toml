@@ -1,0 +1,9 @@
+[package]
+name = "mere-notes"
+version = "0.1.0"
+
+# Dependencies are packages inside the Mere compiler monorepo (subdir).
+# `mere install` fetches them into .mere_modules/ and writes mere.lock.
+[dependencies]
+http = { git = "https://github.com/merelang/mere", subdir = "contrib/http", rev = "ba15441dc16e754dc3eefd30fc054ff52bd8eea0" }
+db   = { git = "https://github.com/merelang/mere", subdir = "contrib/db",   rev = "ba15441dc16e754dc3eefd30fc054ff52bd8eea0" }

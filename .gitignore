@@ -4,3 +4,7 @@
 
 # editor / OS
 .DS_Store
+
+# installed by `mere install`
+.mere_modules/
+mere-notes-redis

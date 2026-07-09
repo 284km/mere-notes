@@ -24,25 +24,30 @@ are preserved in git history.
 
 ## Dependencies
 
-Vendored under `.mere_modules/` (manual copy — see each package's
-`VENDOR.md` for the pinned source commit):
+Declared in [`mere.toml`](./mere.toml) and installed with `mere install`
+(v0.2 package system) — `.mere_modules/` is generated, not committed:
 
-- `http` — `router`, `escape`, `sse` (plus `json_body` / `websocket`
-  from earlier milestones), from `merelang/mere` `contrib/http/`
-- `db` — `redis`, from `merelang/mere` `contrib/db/`
+- `http` — `contrib/http` from `merelang/mere` (router / sse / escape / …)
+- `db` — `contrib/db` from `merelang/mere` (redis / …)
 
-Vendored under their **source directory names** (`http`, `db`, not
-`mere-http`/`mere-db`) so `.mere_modules/` mirrors `contrib/` and
-cross-package relative imports resolve — see PAIN P2.
+`mere install` also pulls the transitive `log` package (contrib/http's
+`access_log` imports `../log/log.mere`) and writes [`mere.lock`](./mere.lock)
+with the resolved commit + a content hash. Packages land under their bare
+source-dir names so `.mere_modules/` mirrors `contrib/` and cross-package
+relative imports resolve — see PAIN P2.
 
 ## Build & run
 
 ```sh
 MERE=../merelang/mere    # path to your Mere compiler checkout
 
-# Redis for pub/sub fan-out
+# 1. install dependencies declared in mere.toml
+$MERE/_build/default/bin/mere.exe install
+
+# 2. Redis for pub/sub fan-out
 docker run -d --name mere-notes-redis -p 15604:6379 redis:7
 
+# 3. compile
 $MERE/_build/default/bin/mere.exe -w main.mere > /tmp/notes.wat
 wat2wasm --enable-tail-call /tmp/notes.wat -o /tmp/notes.wasm
 
