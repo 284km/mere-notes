@@ -40,30 +40,30 @@ relative imports resolve — see PAIN P2.
 
 ## Build & run
 
+Only a `mere` binary is needed — `mere install` fetches both the contrib
+dependencies (`.mere_modules/`) and the Node runtime host (`.mere_host/`,
+from the `[host]` entry), so no compiler source tree is required at
+runtime. `mere serve` runs the compiled wasm on that vendored host.
+
 ```sh
-MERE=../merelang/mere    # path to your Mere compiler checkout
+mere install                                   # deps + host from mere.toml
+docker run -d --name mere-notes-redis -p 15604:6379 redis:7   # pub/sub
 
-# 1. install dependencies declared in mere.toml
-$MERE/_build/default/bin/mere.exe install
+mere -w main.mere > notes.wat
+wat2wasm --enable-tail-call notes.wat -o notes.wasm
 
-# 2. Redis for pub/sub fan-out
-docker run -d --name mere-notes-redis -p 15604:6379 redis:7
+mere serve notes.wasm                          # → :8080
 
-# 3. compile
-$MERE/_build/default/bin/mere.exe -w main.mere > /tmp/notes.wat
-wat2wasm --enable-tail-call /tmp/notes.wat -o /tmp/notes.wasm
-
-# one instance
-node $MERE/scripts/run_http_server.js /tmp/notes.wasm   # → :8080
-
-# two instances, to see cross-instance fan-out (two shells)
-PORT=8080 node $MERE/scripts/run_http_server.js /tmp/notes.wasm
-PORT=8081 node $MERE/scripts/run_http_server.js /tmp/notes.wasm
-# open http://localhost:8080/ and http://localhost:8081/ , type in one → the other updates
+# two instances, to see cross-instance convergence (two shells)
+PORT=8080 mere serve notes.wasm
+PORT=8081 mere serve notes.wasm
+# open http://localhost:8080/ and http://localhost:8081/ , type in one → the other converges
 ```
+
+(`mere serve` just runs `node .mere_host/run_http_server.js notes.wasm`.)
 
 Realtime needs the persistent node host (`run_http_server.js` + the
 `sse_redis_bridge.js` subscribe bridge), not a stateless Cloudflare
 Worker — long-lived streaming connections don't fit the request-scoped
-Worker model. Those host scripts currently live in the compiler repo
-(see PAIN P7).
+Worker model. Those host files are now vendored into `.mere_host/` by
+`mere install` (PAIN P7), so the app carries its own runtime.

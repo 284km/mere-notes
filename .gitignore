@@ -8,3 +8,5 @@
 # installed by `mere install`
 .mere_modules/
 mere-notes-redis
+.mere_host/
+notes.wasm
