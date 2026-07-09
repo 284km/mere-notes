@@ -66,7 +66,7 @@ consumer has to clone + `dune build` the whole OCaml project first.
 `opam install mere`, or a `mere` launcher — is an onboarding blocker
 separate from the package system.
 
-## P5 🔴 (predicted) WebSocket is broadcast-only — no server-side inbound
+## P5 🟢 WebSocket is broadcast-only — no server-side inbound (resolved by design)
 
 `contrib/http/websocket.mere` exposes `ws_broadcast channel payload` and
 `ws_client_count channel`. Peer→peer messages are relayed JS-side; Mere
@@ -74,13 +74,16 @@ never sees individual inbound frames. Fine for chat fanout (milestone 1),
 but collaborative notes (milestone 3) needs the server to *process* each
 edit (apply to shared doc, merge, persist). No inbound hook exists yet.
 
-**Signal:** add a server-side receive hook (`ws_on_message`?) to the
-glue/contrib, or route messages through `POST` + Redis instead of raw WS
-relay. **Milestone 2 took the second path** (see P6): because Mere can't
-see inbound WS frames, it can't publish them cross-instance — so M2
-switched chat to SSE (server→client) + POST (client→server), which puts
-every message through Mere. WS peer-relay is effectively single-instance
-only. The inbound-hook question comes back for real at M3 (collab edits).
+**Resolution (M3):** the predicted "collab editing forces a WS inbound
+hook" wall **did not materialize.** Routing each edit through `POST`
+(which Mere already sees) + Redis as the authoritative store handles
+receive → apply → persist → fan-out end to end, with no WS inbound. M2
+took this path for chat; M3 extended it to a shared document. WS
+peer-relay stays a single-instance toy; SSE+POST+Redis is the real
+realtime shape. The one thing this leaves on the table is *concurrent*
+editing — see P8. Mirrors the project's Phase-31 finding: the feared
+capability gap turned out avoidable; only a perf/correctness edge remains,
+so defer it demand-driven.
 
 ## P6 🟢 Multi-instance fan-out forces SSE + POST over the WS hub
 
@@ -116,3 +119,27 @@ Adding the Redis dependency meant another manual `cp` into
 (`redis`, `sse`, `escape`) happen to have no internal imports, so P2
 didn't bite — but that's luck, not hygiene; the whole-package vendoring
 hazard from P2 is unchanged.
+
+## P8 🔴 Concurrent editing: last-write-wins loses edits
+
+The collaborative note (M3) is last-write-wins on the *whole document*:
+each edit POSTs the full textarea, `SET note:main`, and fans out. Two
+people typing at once overwrite each other, and the client only adopts
+remote text when its textarea isn't focused (a deliberately naive guard).
+Functionally it's a live shared note; under genuine concurrent editing it
+silently drops changes.
+
+**Signal:** this is the real motivator for character-level ops (OT/CRDT)
+plus a low-latency bidirectional channel — i.e. the WS *inbound* hook
+from P5, now justified by *correctness under concurrency* rather than by
+"we need WS." It's a demand-driven next step, not a blocker: the note
+works today for turn-taking / single-editor-at-a-time use.
+
+## P9 🟡 `Cons` takes a tuple, not curried args (paper cut)
+
+Writing `redis_command fd (Cons "GET" (Cons key Nil))` type-errored:
+Mere's list `Cons` is `Cons (head, tail)` — one tuple argument — not
+curried `Cons head tail`. Easy to trip on when you're thinking in the
+ML/Haskell curried-constructor idiom. Worked around by writing
+`Cons ("GET", Cons (key, Nil))`. Minor, but a real first-hour stumble; a
+list literal sugar (`["GET", key]`) for command args would remove it.

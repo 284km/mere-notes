@@ -1,37 +1,37 @@
 // mere-notes — a realtime app built in Mere, dogfooding the package
 // system from *outside* the compiler's monorepo.
 //
-// Milestone 2 (this file): multi-instance chat, fanned out via Redis
-// pub/sub. A POST lands on any instance → `redis_publish "chat"` → every
-// instance's JS subscribe bridge (`sse_bridge_from_redis`) receives it
-// and `sse_broadcast`s to its local SSE clients. Two instances behind
-// different ports already fan out to each other.
+// Milestone 3 (this file): a collaborative note. Everyone editing the
+// same document sees each other's changes live, across server instances.
 //
-//   POST /api/message  (instance A) ─ redis_publish ─▶ Redis "chat"
-//                                                        │
-//                                              ┌─────────┴─────────┐
-//                                              ▼                   ▼
-//                                       bridge (inst A)     bridge (inst B)
-//                                       sse_broadcast       sse_broadcast
+//   textarea ─(debounced POST /api/note, full text)─▶ instance
+//        ▲                                              │
+//        │                                     SET note:main <text>
+//   EventSource /sse/note                      redis_publish "note"
+//        │                                              │
+//        └──────── sse_broadcast ◀── JS bridge ◀── Redis "note" channel
 //
-// Why SSE + POST, not the WebSocket hub of milestone 1: cross-instance
-// fan-out needs the server to *see* each message so it can publish it to
-// Redis. The WS contrib relays peer messages JS-side and never surfaces
-// them to Mere (see PAIN P5), so it can't publish cross-instance. SSE
-// (server→client) + POST (client→server) puts every message through Mere,
-// which is exactly what pub/sub fan-out needs.
+// Redis is the authoritative store (key `note:main`): a fresh client
+// GETs the current text on load, edits SET it, and every instance's SSE
+// bridge relays the change to its connected editors.
 //
-// Run one instance:
+// About the WebSocket "wall" (PAIN P5): collaborative editing was
+// supposed to force a server-side WS inbound hook. It didn't — routing
+// each edit through POST (which Mere already sees) + Redis handles
+// receive/apply/persist/fan-out end to end, no WS inbound needed. The
+// genuine limitation that remains is *concurrent* editing: this MVP is
+// last-write-wins on the whole document, so two people typing at once
+// clobber each other. Fixing that (OT/CRDT + a low-latency op channel)
+// is where WS inbound / a richer edit protocol becomes a real
+// correctness motivator — see PAIN P8. Deferred, demand-driven.
+//
+// Run (needs Redis + the node host — see README):
 //   docker run -d --name mere-notes-redis -p 15604:6379 redis:7
 //   MERE=../merelang/mere
 //   $MERE/_build/default/bin/mere.exe -w main.mere > /tmp/notes.wat
 //   wat2wasm --enable-tail-call /tmp/notes.wat -o /tmp/notes.wasm
 //   node $MERE/scripts/run_http_server.js /tmp/notes.wasm
-//
-// Run two instances (two shells) to see cross-instance fan-out:
-//   PORT=8080 node $MERE/scripts/run_http_server.js /tmp/notes.wasm
-//   PORT=8081 node $MERE/scripts/run_http_server.js /tmp/notes.wasm
-//   # open http://localhost:8081/ , POST to :8080 → :8081 sees it
+//   # open http://localhost:8080/ in two tabs (or two instances) and type
 
 extern fn http_serve: int -> (str -> str) -> unit;
 extern fn http_current_body: unit -> str;
@@ -40,26 +40,24 @@ extern fn http_set_content_type: str -> unit;
 extern fn getenv: str -> str;
 
 import "mere-http/router.mere";
-import "mere-http/json_body.mere";
 import "mere-http/escape.mere";
 import "mere-http/sse.mere";
 import "mere-db/redis.mere";
 
 let redis_host = "127.0.0.1" in
 let redis_port = 15604 in
-let channel    = "chat" in
+let channel    = "note" in
+let note_key   = "note:main" in
 
-// One publish connection shared across the process; the SUBSCRIBE side
-// lives in the JS bridge (sse_bridge_from_redis), so this fd only
-// publishes.
-let pub_fd = redis_connect redis_host redis_port in
-let _ = if pub_fd < 0 then
-          let _ = print ("redis publish connect failed at "
+// One connection for GET / SET / PUBLISH; the SUBSCRIBE side is the JS
+// bridge (sse_bridge_from_redis), so this fd never enters subscribe mode.
+let fd = redis_connect redis_host redis_port in
+let _ = if fd < 0 then
+          let _ = print ("redis connect failed at "
                       ++ redis_host ++ ":" ++ show redis_port) in
           fail "cannot start without Redis"
         else () in
 
-// Kick off the JS-side subscribe → sse_broadcast bridge. Idempotent.
 let _ = sse_bridge_from_redis channel redis_host redis_port in
 
 // ---- handlers ---------------------------------------------------------
@@ -67,42 +65,48 @@ let _ = sse_bridge_from_redis channel redis_host redis_port in
 let home = fn (req: str) ->
   let _ = http_set_content_type "text/html; charset=utf-8" in
   "<!doctype html>\n" ++
-  "<meta charset=utf-8><title>mere-notes chat</title>" ++
-  "<style>body\{font:14px/1.4 system-ui;max-width:40em;margin:1em auto}" ++
-  "form\{display:flex;gap:.5em}#log\{height:20em;overflow:auto;" ++
-  "border:1px solid #ccc;padding:.5em;margin:.5em 0}</style>" ++
-  "<h1>mere-notes · chat</h1>" ++
-  "<p><small>Milestone 2: multi-instance, fanned out via Redis pub/sub. " ++
-  "Post here and any other instance's tab sees it.</small></p>" ++
-  "<div id=log></div>" ++
-  "<form id=f><input id=n placeholder=name size=8>" ++
-  "<input id=t placeholder=message required style=flex:1>" ++
-  "<button>send</button></form>" ++
+  "<meta charset=utf-8><title>mere-notes</title>" ++
+  "<style>body\{font:14px/1.4 system-ui;max-width:44em;margin:1em auto}" ++
+  "textarea\{width:100%;height:24em;font:13px/1.5 ui-monospace,monospace;" ++
+  "padding:.6em;box-sizing:border-box}" ++
+  "#st\{color:#888;font-size:12px}</style>" ++
+  "<h1>mere-notes</h1>" ++
+  "<p><small>A shared note. Open this in two tabs or two instances and " ++
+  "type — edits sync live via Redis. (MVP: last-write-wins; see PAIN " ++
+  "P8.)</small></p>" ++
+  "<textarea id=note placeholder=\"start typing…\"></textarea>" ++
+  "<p id=st>connecting…</p>" ++
   "<script>\n" ++
-  "const log=document.getElementById('log');\n" ++
-  "const es=new EventSource('/sse/chat');\n" ++
+  "const ta=document.getElementById('note'),st=document.getElementById('st');\n" ++
+  "fetch('/api/note').then(r=>r.text()).then(t=>\{ta.value=t;st.textContent='ready'});\n" ++
+  "let timer=null;\n" ++
+  "ta.addEventListener('input',()=>\{clearTimeout(timer);" ++
+    "st.textContent='saving…';" ++
+    "timer=setTimeout(()=>\{fetch('/api/note',\{method:'POST',body:ta.value})" ++
+      ".then(()=>\{st.textContent='saved'})},250)});\n" ++
+  "const es=new EventSource('/sse/note');\n" ++
+  "es.onopen=()=>\{st.textContent='ready'};\n" ++
   "es.onmessage=(e)=>\{const m=JSON.parse(e.data);" ++
-    "log.insertAdjacentHTML('beforeend', " ++
-      "'<div><b>'+m.author+':</b> '+m.text+'</div>');" ++
-    "log.scrollTop=log.scrollHeight};\n" ++
-  "document.getElementById('f').onsubmit=async e=>\{" ++
-    "e.preventDefault();" ++
-    "await fetch('/api/message',\{method:'POST'," ++
-      "body:JSON.stringify(\{author:document.getElementById('n').value||'anon'," ++
-      "text:document.getElementById('t').value})});" ++
-    "document.getElementById('t').value=''};\n" ++
+    // Don't clobber the local cursor while this user is typing; only
+    // adopt remote text when the textarea isn't focused. This naive
+    // rule is exactly the concurrent-edit limitation (PAIN P8).
+    "if(document.activeElement!==ta)\{ta.value=m.text;st.textContent='updated'}};\n" ++
   "</script>\n" ;
 
-let post_msg = fn (req: str) ->
-  let author = body_field "author" in
-  let text   = body_field "text" in
-  let author_safe = if str_eq author "" then "anon" else html_escape author in
-  let text_safe   = html_escape text in
-  let json = "\{\"author\":\"" ++ author_safe
-         ++ "\",\"text\":\"" ++ text_safe ++ "\"}" in
-  let n = redis_publish pub_fd channel json in
+let get_note = fn (req: str) ->
+  let reply = redis_command fd (Cons ("GET", Cons (note_key, Nil))) in
+  let text = match redis_as_str reply with
+             | Some s -> s
+             | None -> "" in
+  let _ = http_set_content_type "text/plain; charset=utf-8" in
+  text ;
+
+let post_note = fn (req: str) ->
+  let text = http_current_body () in
+  let _ = redis_command fd (Cons ("SET", Cons (note_key, Cons (text, Nil)))) in
+  let _ = redis_publish fd channel ("\{\"text\":" ++ jstr text ++ "}") in
   let _ = http_set_content_type "application/json" in
-  "\{\"delivered_to\":" ++ show n ++ "}\n" ;
+  "\{\"ok\":true}\n" ;
 
 let not_found = fn (req: str) ->
   let _ = http_set_status 404 in
@@ -110,17 +114,17 @@ let not_found = fn (req: str) ->
   "not found\n" ;
 
 let routes =
-  Cons (route "GET"  "/"            home,
-  Cons (route "POST" "/api/message" post_msg,
-  Nil)) in
+  Cons (route "GET"  "/"          home,
+  Cons (route "GET"  "/api/note"  get_note,
+  Cons (route "POST" "/api/note"  post_note,
+  Nil))) in
 
 let handle = router routes not_found in
 
-// Port override via env — run two instances painlessly (`PORT=8081 ...`).
 let port_str = getenv "PORT" in
 let port = if str_eq port_str "" then 8080 else int_of_str port_str in
 
-let _ = print ("mere-notes chat on :" ++ show port
+let _ = print ("mere-notes on :" ++ show port
             ++ " (redis " ++ redis_host ++ ":" ++ show redis_port ++ ")") in
 let _ = http_serve port handle in
 0

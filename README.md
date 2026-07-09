@@ -5,24 +5,30 @@ built **outside** the compiler monorepo to dogfood the package system
 and surface real pain. See [PAIN.md](./PAIN.md) for the running friction
 log — that log is the point of this project as much as the app is.
 
+`main.mere` is the collaborative note (milestone 3). Earlier milestones
+are preserved in git history.
+
 ## Milestones
 
 1. **Single-instance WebSocket chat** — JS-side auto-relay hub + server
-   announcements via `ws_broadcast`. (See git history / `M1` tag.)
-2. **Multi-instance SSE + Redis pub/sub fan-out** ← you are here. A POST
-   to any instance reaches SSE clients on every instance. Switched from
-   WS to SSE+POST because cross-instance fan-out needs the server to see
-   each message (see PAIN P5/P6).
-3. **Collaborative notes** — server-side edit processing (this is where
-   the broadcast-only WS API is expected to bite; see PAIN P5).
+   announcements via `ws_broadcast`. (`m1` tag.)
+2. **Multi-instance SSE + Redis pub/sub fan-out** — a POST to any
+   instance reaches SSE clients on every instance. Switched from WS to
+   SSE+POST because cross-instance fan-out needs the server to see each
+   message (PAIN P5/P6). (in the `Milestone 2` commit.)
+3. **Collaborative note** ← you are here. A shared document with Redis as
+   the authoritative store (`GET`/`SET note:main`); edits POST the full
+   text, persist, and fan out live across instances. The WS-inbound
+   "wall" was avoided via POST+Redis (PAIN P5); concurrent editing is
+   last-write-wins for now (PAIN P8).
 
 ## Dependencies
 
 Vendored under `.mere_modules/` (manual copy — see each package's
 `VENDOR.md` for the pinned source commit):
 
-- `mere-http` — `router`, `json_body`, `escape`, `sse` (+ `websocket`
-  from M1), from `merelang/mere` `contrib/http/`
+- `mere-http` — `router`, `escape`, `sse` (plus `json_body` / `websocket`
+  from earlier milestones), from `merelang/mere` `contrib/http/`
 - `mere-db` — `redis`, from `merelang/mere` `contrib/db/`
 
 ## Build & run
@@ -42,7 +48,7 @@ node $MERE/scripts/run_http_server.js /tmp/notes.wasm   # → :8080
 # two instances, to see cross-instance fan-out (two shells)
 PORT=8080 node $MERE/scripts/run_http_server.js /tmp/notes.wasm
 PORT=8081 node $MERE/scripts/run_http_server.js /tmp/notes.wasm
-# open http://localhost:8081/ , post from :8080 → :8081 sees it
+# open http://localhost:8080/ and http://localhost:8081/ , type in one → the other updates
 ```
 
 Realtime needs the persistent node host (`run_http_server.js` + the
