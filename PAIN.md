@@ -8,6 +8,9 @@ mature.
 
 Status legend: 🔴 open · 🟡 worked around · 🟢 fixed upstream
 
+Milestones: **M1** single-instance WS chat · **M2** multi-instance
+SSE + Redis pub/sub fan-out (both shipped & verified).
+
 ---
 
 ## P1 🟡 No standalone package repos to depend on
@@ -71,6 +74,45 @@ never sees individual inbound frames. Fine for chat fanout (milestone 1),
 but collaborative notes (milestone 3) needs the server to *process* each
 edit (apply to shared doc, merge, persist). No inbound hook exists yet.
 
-**Signal (not yet hit):** add a server-side receive hook
-(`ws_on_message`?) to the glue/contrib, or route edits through
-`POST` + `redis_stream` instead of raw WS relay. Decide at milestone 3.
+**Signal:** add a server-side receive hook (`ws_on_message`?) to the
+glue/contrib, or route messages through `POST` + Redis instead of raw WS
+relay. **Milestone 2 took the second path** (see P6): because Mere can't
+see inbound WS frames, it can't publish them cross-instance — so M2
+switched chat to SSE (server→client) + POST (client→server), which puts
+every message through Mere. WS peer-relay is effectively single-instance
+only. The inbound-hook question comes back for real at M3 (collab edits).
+
+## P6 🟢 Multi-instance fan-out forces SSE + POST over the WS hub
+
+Discovered building M2. Cross-instance fan-out needs the server to *see*
+each message so it can `redis_publish` it; the WS contrib relays peers
+JS-side and never surfaces frames to Mere (P5). So M2 uses SSE for
+server→client push + POST for client→server + Redis pub/sub across
+instances. Verified: POST to instance A (`:8080`) is received by an SSE
+client on instance B (`:8081`), delivered via Redis.
+
+**Not a bug — a design constraint worth writing down:** "realtime in
+Mere" today means SSE+POST+Redis, not bidirectional WS, once you go past
+one instance. The WS hub is fine for a single-process toy.
+
+## P7 🔴 Realtime depends on host-side JS bridge scripts, un-vendored
+
+M2's Redis SUBSCRIBE loop runs in `scripts/sse_redis_bridge.js`, invoked
+by the `sse_bridge_from_redis` extern; the whole app runs on
+`scripts/run_http_server.js`. Both live in the **compiler repo**, not in
+this app and not installed anywhere. So the run recipe needs a compiler
+checkout for its `scripts/` in addition to its `bin/` — the app is not
+self-contained even with contrib vendored.
+
+**Signal:** compounds P4. A consumer needs the host runtime (http server
++ bridges + `redis_*`/`sse_*`/`ws_*` externs) as a distributable unit —
+an installed `mere-runtime` / packaged node host — separate from the
+language and from vendored `.mere` packages.
+
+## P1/P2 re-hit at M2
+
+Adding the Redis dependency meant another manual `cp` into
+`.mere_modules/mere-db/` (P1 again). The modules needed this round
+(`redis`, `sse`, `escape`) happen to have no internal imports, so P2
+didn't bite — but that's luck, not hygiene; the whole-package vendoring
+hazard from P2 is unchanged.

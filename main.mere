@@ -1,28 +1,68 @@
 // mere-notes — a realtime app built in Mere, dogfooding the package
 // system from *outside* the compiler's monorepo.
 //
-// Milestone 1 (this file): single-instance WebSocket chat. The hub
-// auto-relays peer messages JS-side; the server can push announcements
-// through `ws_broadcast`. Later milestones add Redis pub/sub fan-out
-// across instances, then server-side edit processing for collaborative
-// notes (which is where the current WS API — broadcast-only, no inbound
-// hook — will bite; that's the pain we're here to find).
+// Milestone 2 (this file): multi-instance chat, fanned out via Redis
+// pub/sub. A POST lands on any instance → `redis_publish "chat"` → every
+// instance's JS subscribe bridge (`sse_bridge_from_redis`) receives it
+// and `sse_broadcast`s to its local SSE clients. Two instances behind
+// different ports already fan out to each other.
 //
-// Run:
-//   MERE=../merelang/mere    # path to the compiler checkout
+//   POST /api/message  (instance A) ─ redis_publish ─▶ Redis "chat"
+//                                                        │
+//                                              ┌─────────┴─────────┐
+//                                              ▼                   ▼
+//                                       bridge (inst A)     bridge (inst B)
+//                                       sse_broadcast       sse_broadcast
+//
+// Why SSE + POST, not the WebSocket hub of milestone 1: cross-instance
+// fan-out needs the server to *see* each message so it can publish it to
+// Redis. The WS contrib relays peer messages JS-side and never surfaces
+// them to Mere (see PAIN P5), so it can't publish cross-instance. SSE
+// (server→client) + POST (client→server) puts every message through Mere,
+// which is exactly what pub/sub fan-out needs.
+//
+// Run one instance:
+//   docker run -d --name mere-notes-redis -p 15604:6379 redis:7
+//   MERE=../merelang/mere
 //   $MERE/_build/default/bin/mere.exe -w main.mere > /tmp/notes.wat
 //   wat2wasm --enable-tail-call /tmp/notes.wat -o /tmp/notes.wasm
 //   node $MERE/scripts/run_http_server.js /tmp/notes.wasm
-//   # open http://localhost:8080/ in two tabs and chat
+//
+// Run two instances (two shells) to see cross-instance fan-out:
+//   PORT=8080 node $MERE/scripts/run_http_server.js /tmp/notes.wasm
+//   PORT=8081 node $MERE/scripts/run_http_server.js /tmp/notes.wasm
+//   # open http://localhost:8081/ , POST to :8080 → :8081 sees it
 
 extern fn http_serve: int -> (str -> str) -> unit;
 extern fn http_current_body: unit -> str;
 extern fn http_set_status: int -> unit;
 extern fn http_set_content_type: str -> unit;
+extern fn getenv: str -> str;
 
 import "mere-http/router.mere";
-import "mere-http/websocket.mere";
 import "mere-http/json_body.mere";
+import "mere-http/escape.mere";
+import "mere-http/sse.mere";
+import "mere-db/redis.mere";
+
+let redis_host = "127.0.0.1" in
+let redis_port = 15604 in
+let channel    = "chat" in
+
+// One publish connection shared across the process; the SUBSCRIBE side
+// lives in the JS bridge (sse_bridge_from_redis), so this fd only
+// publishes.
+let pub_fd = redis_connect redis_host redis_port in
+let _ = if pub_fd < 0 then
+          let _ = print ("redis publish connect failed at "
+                      ++ redis_host ++ ":" ++ show redis_port) in
+          fail "cannot start without Redis"
+        else () in
+
+// Kick off the JS-side subscribe → sse_broadcast bridge. Idempotent.
+let _ = sse_bridge_from_redis channel redis_host redis_port in
+
+// ---- handlers ---------------------------------------------------------
 
 let home = fn (req: str) ->
   let _ = http_set_content_type "text/html; charset=utf-8" in
@@ -32,53 +72,55 @@ let home = fn (req: str) ->
   "form\{display:flex;gap:.5em}#log\{height:20em;overflow:auto;" ++
   "border:1px solid #ccc;padding:.5em;margin:.5em 0}</style>" ++
   "<h1>mere-notes · chat</h1>" ++
-  "<p><small>Milestone 1: single-instance hub. Two tabs = two peers. " ++
-  "Server announcements go through <code>POST /announce</code>.</small></p>" ++
+  "<p><small>Milestone 2: multi-instance, fanned out via Redis pub/sub. " ++
+  "Post here and any other instance's tab sees it.</small></p>" ++
   "<div id=log></div>" ++
   "<form id=f><input id=n placeholder=name size=8>" ++
   "<input id=t placeholder=message required style=flex:1>" ++
   "<button>send</button></form>" ++
   "<script>\n" ++
   "const log=document.getElementById('log');\n" ++
-  "const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')" ++
-  "  +location.host+'/ws/chat');\n" ++
-  "ws.onmessage=(e)=>\{log.insertAdjacentHTML('beforeend'," ++
-    "'<div>'+e.data+'</div>');log.scrollTop=log.scrollHeight};\n" ++
-  "document.getElementById('f').onsubmit=e=>\{e.preventDefault();" ++
-    "const n=document.getElementById('n').value||'anon';" ++
-    "const t=document.getElementById('t').value;" ++
-    "ws.send('<b>'+n+':</b> '+t);" ++
-    "log.insertAdjacentHTML('beforeend','<div><b>'+n+':</b> '+t+' <em>(you)</em></div>');" ++
-    "log.scrollTop=log.scrollHeight;" ++
+  "const es=new EventSource('/sse/chat');\n" ++
+  "es.onmessage=(e)=>\{const m=JSON.parse(e.data);" ++
+    "log.insertAdjacentHTML('beforeend', " ++
+      "'<div><b>'+m.author+':</b> '+m.text+'</div>');" ++
+    "log.scrollTop=log.scrollHeight};\n" ++
+  "document.getElementById('f').onsubmit=async e=>\{" ++
+    "e.preventDefault();" ++
+    "await fetch('/api/message',\{method:'POST'," ++
+      "body:JSON.stringify(\{author:document.getElementById('n').value||'anon'," ++
+      "text:document.getElementById('t').value})});" ++
     "document.getElementById('t').value=''};\n" ++
-  "</script>\n"
-  ;
+  "</script>\n" ;
 
-let announce_h = fn (req: str) ->
-  let msg = body_field "msg" in
-  if str_eq msg "" then
-    let _ = http_set_status 400 in
-    let _ = http_set_content_type "text/plain" in
-    "missing msg\n"
-  else
-    let _ = ws_broadcast "chat" ("[admin] " ++ msg) in
-    let n = ws_client_count "chat" in
-    let _ = http_set_content_type "application/json" in
-    "\{\"delivered_to\":" ++ show n ++ "}\n"
-  ;
+let post_msg = fn (req: str) ->
+  let author = body_field "author" in
+  let text   = body_field "text" in
+  let author_safe = if str_eq author "" then "anon" else html_escape author in
+  let text_safe   = html_escape text in
+  let json = "\{\"author\":\"" ++ author_safe
+         ++ "\",\"text\":\"" ++ text_safe ++ "\"}" in
+  let n = redis_publish pub_fd channel json in
+  let _ = http_set_content_type "application/json" in
+  "\{\"delivered_to\":" ++ show n ++ "}\n" ;
 
 let not_found = fn (req: str) ->
   let _ = http_set_status 404 in
   let _ = http_set_content_type "text/plain" in
-  "not found\n"
-  ;
+  "not found\n" ;
 
 let routes =
-  Cons (route "GET"  "/"          home,
-  Cons (route "POST" "/announce"  announce_h,
+  Cons (route "GET"  "/"            home,
+  Cons (route "POST" "/api/message" post_msg,
   Nil)) in
 
 let handle = router routes not_found in
-let _ = print "mere-notes chat on :8080" in
-let _ = http_serve 8080 handle in
+
+// Port override via env — run two instances painlessly (`PORT=8081 ...`).
+let port_str = getenv "PORT" in
+let port = if str_eq port_str "" then 8080 else int_of_str port_str in
+
+let _ = print ("mere-notes chat on :" ++ show port
+            ++ " (redis " ++ redis_host ++ ":" ++ show redis_port ++ ")") in
+let _ = http_serve port handle in
 0
