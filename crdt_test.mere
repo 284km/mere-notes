@@ -1,0 +1,43 @@
+// crdt_test.mere — convergence check for the RGA CRDT.
+// Run with the interpreter:  mere crdt_test.mere
+
+import "crdt.mere";
+
+// Three inserts: site 1 types "A" then "B" (B after A); site 2
+// concurrently types "X" at the start (after root, like A).
+//   OpIns site ctr has_aft aft_site aft_ctr ch
+let insA = OpIns (1, 1, false, 0, 0, "A") in
+let insB = OpIns (1, 2, true,  1, 1, "B") in
+let insX = OpIns (2, 1, false, 0, 0, "X") in
+
+// Two delivery orders (both keep A before B — causal — but move X).
+let order1 = Cons (insA, Cons (insB, Cons (insX, Nil))) in
+let order2 = Cons (insX, Cons (insA, Cons (insB, Nil))) in
+let order3 = Cons (insA, Cons (insX, Cons (insB, Nil))) in
+
+let r1 = render (apply_ops Nil order1) in
+let r2 = render (apply_ops Nil order2) in
+let r3 = render (apply_ops Nil order3) in
+
+// Root siblings A(1,1) and X(2,1): equal ctr, X's site is higher, so X
+// sorts first. Then A's child B. Expected "XAB" for every order.
+let converge =
+  str_eq r1 "XAB" && str_eq r2 "XAB" && str_eq r3 "XAB" in
+
+// Idempotent apply: replaying an op changes nothing.
+let r1dup = render (apply_ops (apply_ops Nil order1) order1) in
+let idem = str_eq r1dup "XAB" in
+
+// Delete A: it's tombstoned but its child B survives → "XB".
+let orderD = Cons (insA, Cons (insB, Cons (insX, Cons (OpDel (1, 1), Nil)))) in
+let rd = render (apply_ops Nil orderD) in
+let del_ok = str_eq rd "XB" in
+
+let _ = print ("order1 = " ++ r1) in
+let _ = print ("order2 = " ++ r2) in
+let _ = print ("order3 = " ++ r3) in
+let _ = print ("delete = " ++ rd) in
+let _ = print (if converge then "PASS converge (all XAB)" else "FAIL converge") in
+let _ = print (if idem then "PASS idempotent" else "FAIL idempotent") in
+let _ = print (if del_ok then "PASS delete (XB)" else "FAIL delete") in
+if converge && idem && del_ok then 0 else 1

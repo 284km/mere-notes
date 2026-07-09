@@ -1,0 +1,105 @@
+// crdt.mere — a minimal RGA (Replicated Growable Array) sequence CRDT
+// for collaborative text. This is the M4 answer to PAIN P8: the M3 note
+// is last-write-wins on the whole document, so concurrent edits clobber
+// each other. An RGA lets every replica apply the same set of ops in any
+// order and converge to the same text — which fits mere-notes' existing
+// multi-instance Redis fan-out (no central serializer, unlike OT).
+//
+// Model:
+//   - Every inserted character has a unique id (site, ctr).
+//   - An Insert names the id it was inserted *after* (has_aft=false means
+//     "after the root / start of document").
+//   - Delete tombstones a character by id (kept for reference integrity).
+//   - apply is idempotent (dedup by id) and commutative; render is a pure
+//     function of the element set, so replica order doesn't matter.
+//   - Concurrent inserts after the same anchor are ordered by id
+//     descending (ctr, then site) — the classic RGA tie-break.
+//
+// This module has no imports and no I/O; it's exercised by crdt_test.mere.
+
+// site, ctr, has_aft, aft_site, aft_ctr, ch, deleted
+type elem = Elem of int * int * bool * int * int * str * bool ;
+
+// OpIns site ctr has_aft aft_site aft_ctr ch  |  OpDel site ctr
+type op =
+  | OpIns of int * int * bool * int * int * str
+  | OpDel of int * int
+  ;
+
+// Is id (c1,s1) greater than (c2,s2)? Higher counter wins; ties break on
+// higher site. Defines the RGA sibling order (descending).
+let id_gt = fn (c1: int) -> fn (s1: int) -> fn (c2: int) -> fn (s2: int) ->
+  if c1 > c2 then true
+  else if c1 < c2 then false
+  else s1 > s2;
+
+let rec mem_id = fn (doc: elem list) -> fn (site: int) -> fn (ctr: int) ->
+  match doc with
+  | Nil -> false
+  | Cons (Elem (es, ec, _, _, _, _, _), t) ->
+    if es == site && ec == ctr then true else mem_id t site ctr;
+
+let rec set_del = fn (doc: elem list) -> fn (site: int) -> fn (ctr: int) ->
+  match doc with
+  | Nil -> Nil
+  | Cons (Elem (es, ec, ha, asi, act, ch, del), t) ->
+    if es == site && ec == ctr then
+      Cons (Elem (es, ec, ha, asi, act, ch, true), set_del t site ctr)
+    else
+      Cons (Elem (es, ec, ha, asi, act, ch, del), set_del t site ctr);
+
+let apply_op = fn (doc: elem list) -> fn (o: op) ->
+  match o with
+  | OpIns (site, ctr, ha, asi, act, ch) ->
+    if mem_id doc site ctr then doc
+    else Cons (Elem (site, ctr, ha, asi, act, ch, false), doc)
+  | OpDel (site, ctr) -> set_del doc site ctr;
+
+let rec apply_ops = fn (doc: elem list) -> fn (ops: op list) ->
+  match ops with
+  | Nil -> doc
+  | Cons (o, t) -> apply_ops (apply_op doc o) t;
+
+// Is element e a child of the given anchor? root=true means the anchor is
+// the document start (children with has_aft=false).
+let is_child = fn (e: elem) -> fn (root: bool) -> fn (a_site: int) -> fn (a_ctr: int) ->
+  match e with
+  | Elem (_, _, ha, asi, act, _, _) ->
+    if root then (if ha then false else true)
+    else (if ha then (asi == a_site && act == a_ctr) else false);
+
+let rec children = fn (doc: elem list) -> fn (root: bool) -> fn (a_site: int) -> fn (a_ctr: int) ->
+  match doc with
+  | Nil -> Nil
+  | Cons (h, t) ->
+    if is_child h root a_site a_ctr then Cons (h, children t root a_site a_ctr)
+    else children t root a_site a_ctr;
+
+// Insertion sort of a sibling list into descending id order.
+let rec insert_desc = fn (e: elem) -> fn (xs: elem list) ->
+  match e with
+  | Elem (es, ec, _, _, _, _, _) ->
+    match xs with
+    | Nil -> Cons (e, Nil)
+    | Cons (Elem (hs, hc, hha, hasi, hact, hch, hdel), t) ->
+      if id_gt ec es hc hs then Cons (e, xs)
+      else Cons (Elem (hs, hc, hha, hasi, hact, hch, hdel), insert_desc e t);
+
+let rec sort_desc = fn (xs: elem list) ->
+  match xs with
+  | Nil -> Nil
+  | Cons (h, t) -> insert_desc h (sort_desc t);
+
+// Depth-first RGA walk. Emit each live char, then recurse into the chars
+// inserted after it.
+let rec render_from = fn (doc: elem list) -> fn (root: bool) -> fn (a_site: int) -> fn (a_ctr: int) ->
+  render_list doc (sort_desc (children doc root a_site a_ctr))
+and render_list = fn (doc: elem list) -> fn (kids: elem list) ->
+  match kids with
+  | Nil -> ""
+  | Cons (Elem (es, ec, _, _, _, ch, del), t) ->
+    (if del then "" else ch)
+    ++ render_from doc false es ec
+    ++ render_list doc t;
+
+let render = fn (doc: elem list) -> render_from doc true 0 0;

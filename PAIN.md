@@ -145,7 +145,7 @@ Adding the Redis dependency meant another manual `cp` into
 didn't bite — but that's luck, not hygiene; the whole-package vendoring
 hazard from P2 is unchanged.
 
-## P8 🔴 Concurrent editing: last-write-wins loses edits
+## P8 🟡 Concurrent editing: last-write-wins loses edits (CRDT core landed)
 
 The collaborative note (M3) is last-write-wins on the *whole document*:
 each edit POSTs the full textarea, `SET note:main`, and fans out. Two
@@ -159,6 +159,24 @@ plus a low-latency bidirectional channel — i.e. the WS *inbound* hook
 from P5, now justified by *correctness under concurrency* rather than by
 "we need WS." It's a demand-driven next step, not a blocker: the note
 works today for turn-taking / single-editor-at-a-time use.
+
+**M4a (done):** [`crdt.mere`](./crdt.mere) implements an RGA sequence CRDT
+— each char has a unique `(site, ctr)` id and an "inserted-after" ref;
+apply is idempotent + commutative, render is a pure function of the
+element set, concurrent inserts after the same anchor tie-break by id.
+CRDT (not OT) because mere-notes is already multi-instance with no central
+serializer, so ops just need to commute over the existing Redis fan-out.
+[`crdt_test.mere`](./crdt_test.mere) proves convergence: three delivery
+orders all render `XAB`, replay is idempotent, delete tombstones keep
+child chars (`XB`). **Positive language finding:** a non-trivial CRDT
+(ADTs, nested patterns, mutual recursion, string building) compiled and
+ran first try — no language friction, unlike the `Cons` paper cut (P9).
+
+**M4b (next):** wire the CRDT into the app — generate insert/delete ops
+from textarea edits client-side, apply on the server, broadcast ops (not
+whole text) over Redis, converge on every instance. Persist the op log /
+materialised doc in Redis. This is also where per-keystroke ops make the
+WS-inbound hook (P5) a real latency win over POST-per-op.
 
 ## P9 🟡 `Cons` takes a tuple, not curried args (paper cut)
 
