@@ -26,24 +26,45 @@ arises" trigger from `58_direction_paper.md`. Options: (a) publish
 contrib packages as their own repos; (b) ship a `mere vendor` tool that
 carves a package subtree out of the monorepo into `.mere_modules/`.
 
-## P2 🔴 contrib import-style inconsistency blocks whole-package vendoring
+## P2 🟢 Vendored package dir name must mirror the source layout
 
-Within `contrib/http/`, modules import each other three different ways:
+Original hypothesis: contrib's mixed import styles (`import "cookie.mere"`
+bare, `import "./query.mere"` relative, `import "../log/log.mere"`
+cross-package) would break whole-package vendoring, and the fix would be
+to rewrite them package-style.
 
-- `import "cookie.mere";`        (bare — resolver-dependent)
-- `import "./query.mere";`       (relative to the file)
-- `import "../log/log.mere";`    (cross-package relative)
+**Investigated — the hypothesis was wrong.** The import styles are fine;
+the resolver tries the importing file's directory first, so bare and `./`
+imports resolve against vendored siblings, and `../otherpkg/mod.mere`
+resolves against `.mere_modules/otherpkg/` — **as long as each package is
+vendored under its source directory name so `.mere_modules/` mirrors
+`contrib/`.** The real bug was on *my* side: I first vendored these as
+`.mere_modules/mere-http/` and `mere-db/`. The `mere-` prefix is what
+breaks cross-package `../` imports (`../log` → `.mere_modules/log`, but
+the package sits at `mere-log`).
 
-The three modules this app needs (`router`, `websocket`, `json_body`)
-happen to have **no** internal imports, so a verbatim copy worked. But
-copying the *whole* `contrib/http/` package would break every module
-that uses `./` or `../` once it's relocated under `.mere_modules/`.
+Empirical check (compiler `-w`):
 
-**Signal:** for contrib to be vendorable as packages, intra-repo imports
-should be package-style and relocation-safe — e.g. `import
-"mere-http/query.mere"` and `import "mere-log/log.mere"` instead of
-relative paths. This is a concrete, low-risk contrib-hygiene fix that
-could go upstream now.
+- `.mere_modules/http/access_log.mere` + `.mere_modules/log/log.mere`
+  (bare names) → `import "../log/log.mere"` resolves, compiles. ✓
+- `.mere_modules/mere-http/…` + `.mere_modules/mere-log/…` → same import
+  fails: `cannot resolve path ../log/log.mere`. ✗
+
+**Fix applied here:** renamed the vendored dirs to bare `http` / `db`.
+No contrib rewrite needed.
+
+**Signal (deferred to v0.2 design):** this collides with the registry's
+`merelang/mere-http` naming. If published packages carry a `mere-` prefix,
+either (a) the installer must strip it to the source dir name on disk, or
+(b) contrib must stop using cross-package *relative* imports in favour of
+package-style ones resolved via `.mere_modules` / a search path — which in
+turn needs the monorepo to resolve package-style imports (e.g. `-I
+contrib`). A real package manager has to pick one; noting the constraint.
+
+Still-inconsistent, genuinely worth an upstream tidy (separate from the
+above): the 3 playground demos `counter/echo/wordcount.mere` import
+`contrib/dom/dom.mere` (project-root-relative) while their `selfhost-*`
+siblings use `../../dom/dom.mere`. Harmonising those is a small, safe PR.
 
 ## P3 🟡 No version pinning in the language
 

@@ -39,10 +39,10 @@ extern fn http_set_status: int -> unit;
 extern fn http_set_content_type: str -> unit;
 extern fn getenv: str -> str;
 
-import "mere-http/router.mere";
-import "mere-http/escape.mere";
-import "mere-http/sse.mere";
-import "mere-db/redis.mere";
+import "http/router.mere";
+import "http/escape.mere";
+import "http/sse.mere";
+import "db/redis.mere";
 
 let redis_host = "127.0.0.1" in
 let redis_port = 15604 in

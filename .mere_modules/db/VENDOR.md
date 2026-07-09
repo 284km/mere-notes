@@ -1,7 +1,9 @@
-# Vendored: mere-db (manual copy)
+# Vendored: db (manual copy)
 
-Same manual-copy workaround as `mere-http` — there is no standalone
-`mere-db` repo yet.
+Same manual-copy workaround as `http` — there is no standalone package
+repo yet. Vendored under its source dir name `db` (not `mere-db`) so
+cross-package relative imports keep resolving — see `http/VENDOR.md` and
+PAIN P2.
 
 | field | value |
 |---|---|

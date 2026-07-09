@@ -27,9 +27,13 @@ are preserved in git history.
 Vendored under `.mere_modules/` (manual copy — see each package's
 `VENDOR.md` for the pinned source commit):
 
-- `mere-http` — `router`, `escape`, `sse` (plus `json_body` / `websocket`
+- `http` — `router`, `escape`, `sse` (plus `json_body` / `websocket`
   from earlier milestones), from `merelang/mere` `contrib/http/`
-- `mere-db` — `redis`, from `merelang/mere` `contrib/db/`
+- `db` — `redis`, from `merelang/mere` `contrib/db/`
+
+Vendored under their **source directory names** (`http`, `db`, not
+`mere-http`/`mere-db`) so `.mere_modules/` mirrors `contrib/` and
+cross-package relative imports resolve — see PAIN P2.
 
 ## Build & run
 
