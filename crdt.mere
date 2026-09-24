@@ -158,15 +158,15 @@ let parse_op = fn (line: str) ->
   match str_split line " " with
   | Cons (tag, rest) ->
     if str_eq tag "I" then
-      match rest with
-      | Cons (s, Cons (c, Cons (ha, Cons (asi, Cons (act, Cons (cp, _)))))) ->
-        OpIns (int_of_str s, int_of_str c, str_eq ha "1",
-               int_of_str asi, int_of_str act, chr (int_of_str cp))
-      | _ -> OpDel (0, 0)
+      (match rest with
+       | Cons (s, Cons (c, Cons (ha, Cons (asi, Cons (act, Cons (cp, _)))))) ->
+         OpIns (int_of_str s, int_of_str c, str_eq ha "1",
+                int_of_str asi, int_of_str act, chr (int_of_str cp))
+       | _ -> OpDel (0, 0))
     else
-      match rest with
-      | Cons (s, Cons (c, _)) -> OpDel (int_of_str s, int_of_str c)
-      | _ -> OpDel (0, 0)
+      (match rest with
+       | Cons (s, Cons (c, _)) -> OpDel (int_of_str s, int_of_str c)
+       | _ -> OpDel (0, 0))
   | Nil -> OpDel (0, 0);
 
 // Rebuild a document from a list of serialised op lines.
