@@ -4,19 +4,19 @@
 name = "db"
 git = "https://github.com/merelang/mere"
 subdir = "contrib/db"
-rev = "1240f7eb6962d157ef5dcc49e5a986abf2c8b6d9"
+rev = "483ee5014d768dc6b6413493cc52168fac3919ce"
 hash = "md5:789c471b3d929bb5e6b4f44149ab15cb"
 
 [[package]]
 name = "http"
 git = "https://github.com/merelang/mere"
 subdir = "contrib/http"
-rev = "1240f7eb6962d157ef5dcc49e5a986abf2c8b6d9"
+rev = "483ee5014d768dc6b6413493cc52168fac3919ce"
 hash = "md5:5b8a9568842c83700bc244346ca40437"
 
 [[package]]
 name = "log"
 git = "https://github.com/merelang/mere"
 subdir = "contrib/log"
-rev = "1240f7eb6962d157ef5dcc49e5a986abf2c8b6d9"
+rev = "483ee5014d768dc6b6413493cc52168fac3919ce"
 hash = "md5:1362e66d0854fd63d7cb0e88e908b59e"

@@ -5,12 +5,12 @@ version = "0.1.0"
 # Dependencies are packages inside the Mere compiler monorepo (subdir).
 # `mere install` fetches them into .mere_modules/ and writes mere.lock.
 [dependencies]
-http = { git = "https://github.com/merelang/mere", subdir = "contrib/http", rev = "1240f7eb6962d157ef5dcc49e5a986abf2c8b6d9" }
-db   = { git = "https://github.com/merelang/mere", subdir = "contrib/db",   rev = "1240f7eb6962d157ef5dcc49e5a986abf2c8b6d9" }
+http = { git = "https://github.com/merelang/mere", subdir = "contrib/http", rev = "483ee5014d768dc6b6413493cc52168fac3919ce" }
+db   = { git = "https://github.com/merelang/mere", subdir = "contrib/db",   rev = "483ee5014d768dc6b6413493cc52168fac3919ce" }
 
 # The Node runtime host (scripts + extern glue) that runs the compiled
 # .wasm. `mere install` vendors it into .mere_host/, so running the app
 # no longer needs a compiler checkout (PAIN P7).
 [host]
 git = "https://github.com/merelang/mere"
-rev = "1240f7eb6962d157ef5dcc49e5a986abf2c8b6d9"
+rev = "483ee5014d768dc6b6413493cc52168fac3919ce"
